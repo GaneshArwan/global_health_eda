@@ -27,7 +27,7 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
-from scipy.stats import linregress, pearsonr, shapiro, spearmanr, t, zscore
+from scipy.stats import chi2, linregress, pearsonr, shapiro, spearmanr, t, zscore
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 try:
@@ -64,8 +64,22 @@ def get_95_ci(slope: float, std_err: float, n_obs: int) -> tuple[float, float]:
     return slope - margin, slope + margin
 
 
+def _breusch_pagan(x_mat: np.ndarray, residuals: np.ndarray) -> tuple[float, float]:
+    """Compute the Breusch-Pagan LM test statistic and p-value for heteroscedasticity."""
+    e2 = residuals**2
+    ss_tot = float(np.sum((e2 - e2.mean()) ** 2))
+    if ss_tot <= 0:
+        return 0.0, 1.0
+    b_bp, *_ = np.linalg.lstsq(x_mat, e2, rcond=None)
+    ss_res = float(np.sum((e2 - x_mat @ b_bp) ** 2))
+    r2_bp = max(0.0, 1.0 - (ss_res / ss_tot))
+    lm = float(len(residuals) * r2_bp)
+    df_bp = max(1, x_mat.shape[1] - 1)
+    return lm, float(chi2.sf(lm, df=df_bp))
+
+
 def _fit_multivariate_ols(df_clean: pd.DataFrame) -> dict[str, Any] | None:
-    """Fit multivariate OLS for Life_Expectancy and compute SEs, p-values, and VIF."""
+    """Fit multivariate OLS for Life_Expectancy and compute OLS/HC3 SEs, Cook's D, BP, and VIF."""
     work = df_clean.copy()
     work["log_gdp"] = np.log(work["GDP_Per_Capita"])
     cols = [col for col, _ in MULTI_PREDICTORS]
@@ -90,14 +104,36 @@ def _fit_multivariate_ols(df_clean: pd.DataFrame) -> dict[str, Any] | None:
     dof = n_obs - k_params
     s2_err = ss_res / dof
     xtx = x_mat.T @ x_mat
-    cov = s2_err * (np.linalg.inv(xtx) if np.linalg.cond(xtx) < 1e12 else np.linalg.pinv(xtx))
+    xtx_inv = np.linalg.inv(xtx) if np.linalg.cond(xtx) < 1e12 else np.linalg.pinv(xtx)
+    cov = s2_err * xtx_inv
     se = np.sqrt(np.maximum(np.diag(cov), 0.0))
     t_stats = np.divide(beta, se, out=np.zeros_like(beta), where=se > 0)
     p_vals = 2.0 * (1.0 - t.cdf(np.abs(t_stats), df=dof))
 
-    # Variance Inflation Factors for each predictor
+    # HC3 heteroscedasticity-robust SEs and Cook's Distance
+    h_diag = np.einsum("ij,jk,ik->i", x_mat, xtx_inv, x_mat)
+    one_minus_h = np.maximum(1.0 - h_diag, 1e-12)
+    meat = (x_mat.T * ((residuals / one_minus_h) ** 2)) @ x_mat
+    cov_hc3 = xtx_inv @ meat @ xtx_inv
+    se_hc3 = np.sqrt(np.maximum(np.diag(cov_hc3), 0.0))
+    t_hc3 = np.divide(beta, se_hc3, out=np.zeros_like(beta), where=se_hc3 > 0)
+    p_hc3 = 2.0 * (1.0 - t.cdf(np.abs(t_hc3), df=dof))
+
+    cooks_d = (
+        (residuals**2 / (k_params * s2_err)) * (h_diag / (one_minus_h**2))
+        if s2_err > 0
+        else np.zeros_like(residuals)
+    )
+    influential_count = int((cooks_d > (4.0 / n_obs)).sum())
+    max_cooks_d = float(np.max(cooks_d))
+    bp_lm, bp_p = _breusch_pagan(x_mat, residuals)
+    shapiro_w, shapiro_p = shapiro(residuals)
+
+    # Variance Inflation Factors & Standardized Betas
+    y_std = float(np.std(y_vec, ddof=1))
     vifs: list[float] = []
-    for idx, col in enumerate(cols):
+    beta_stds: list[float] = []
+    for idx, (col, b_val) in enumerate(zip(cols, beta[1:])):
         other_cols = [c for j, c in enumerate(cols) if j != idx]
         x_other = np.column_stack([np.ones(n_obs)] + [work[c].to_numpy(dtype=float) for c in other_cols])
         y_col = work[col].to_numpy(dtype=float)
@@ -107,15 +143,22 @@ def _fit_multivariate_ols(df_clean: pd.DataFrame) -> dict[str, Any] | None:
         r2_j = 1.0 - (ss_res_j / ss_tot_j) if ss_tot_j > 0 else 1.0
         vif = float(1.0 / (1.0 - r2_j)) if r2_j < 1.0 - 1e-12 else float("inf")
         vifs.append(vif)
+        x_std = float(np.std(y_col, ddof=1))
+        beta_stds.append(float(b_val * (x_std / y_std)) if y_std > 0 else 0.0)
 
     rows = []
-    for name, b_val, se_val, p_val, vif_val in zip(labels, beta[1:], se[1:], p_vals[1:], vifs):
+    for name, b_val, b_std, se_val, se_r, p_val, p_r, vif_val in zip(
+        labels, beta[1:], beta_stds, se[1:], se_hc3[1:], p_vals[1:], p_hc3[1:], vifs
+    ):
         rows.append(
             {
                 "predictor": name,
                 "beta": float(b_val),
+                "beta_std": float(b_std),
                 "se": float(se_val),
+                "se_hc3": float(se_r),
                 "p_val": float(p_val),
+                "p_hc3": float(p_r),
                 "vif": float(vif_val),
             }
         )
@@ -129,6 +172,15 @@ def _fit_multivariate_ols(df_clean: pd.DataFrame) -> dict[str, Any] | None:
         "dof": dof,
         "predictors": rows,
         "max_vif": max(vifs),
+        "fitted": y_hat,
+        "residuals": residuals,
+        "bp_lm": bp_lm,
+        "bp_p": bp_p,
+        "shapiro_w": float(shapiro_w),
+        "shapiro_p": float(shapiro_p),
+        "cooks_d": cooks_d,
+        "influential_count": influential_count,
+        "max_cooks_d": max_cooks_d,
     }
 
 
@@ -193,6 +245,7 @@ def compute_econometric_summary(
     rmse_gdp = float(np.sqrt(mean_squared_error(life_exp, fitted_gdp)))
     mae_gdp = float(mean_absolute_error(life_exp, fitted_gdp))
     shapiro_w, shapiro_p = shapiro(residuals_gdp)
+    bp1_lm, bp1_p = _breusch_pagan(np.column_stack([np.ones(n_obs), log_gdp]), residuals_gdp)
 
     outlier_mask = np.abs(z_gdp) > 2.0
     outlier_df = df_clean.loc[outlier_mask, ["Country", "Region", "GDP_Per_Capita", "Life_Expectancy"]].copy()
@@ -210,11 +263,30 @@ def compute_econometric_summary(
     r2_edu = float(r_edu**2)
     ci_edu_low, ci_edu_high = get_95_ci(float(slope_edu), float(err_edu), n_obs)
     fitted_edu = int_edu + slope_edu * edu
+    residuals_edu = mort - fitted_edu
     rmse_edu = float(np.sqrt(mean_squared_error(mort, fitted_edu)))
     mae_edu = float(mean_absolute_error(mort, fitted_edu))
+    shapiro_w2, shapiro_p2 = shapiro(residuals_edu)
+
+    unc_df = df_clean[df_clean["Child_Mortality_Per_1000"] > 2.0]
+    uncensored_edu: dict[str, Any] | None = None
+    if len(unc_df) >= 3 and unc_df["Education_Index"].nunique() >= 2:
+        sl_u, int_u, r_u, p_u, _ = linregress(
+            unc_df["Education_Index"].to_numpy(dtype=float),
+            unc_df["Child_Mortality_Per_1000"].to_numpy(dtype=float),
+        )
+        uncensored_edu = {
+            "n": int(len(unc_df)),
+            "slope": float(sl_u),
+            "intercept": float(int_u),
+            "r2": float(r_u**2),
+            "p": float(p_u),
+        }
 
     # Correlations (Pearson vs Spearman)
-    corr_matrix = df_clean.select_dtypes(include=[np.number]).corr()
+    num_df = df_clean.select_dtypes(include=[np.number])
+    corr_matrix = num_df.corr()
+    spearman_matrix = num_df.corr(method="spearman")
     rank_corrs: dict[str, dict[str, float]] = {}
     for col in ("GDP_Per_Capita", "Education_Index", "Sanitation_Access_Pct", "Healthcare_Spending_Pct_GDP", "Physicians_Per_10k"):
         pr, pp = pearsonr(df_clean[col], df_clean["Life_Expectancy"])
@@ -250,6 +322,8 @@ def compute_econometric_summary(
             "top_outliers": top_outliers,
             "shapiro_w": float(shapiro_w),
             "shapiro_p": float(shapiro_p),
+            "bp_lm": bp1_lm,
+            "bp_p": bp1_p,
         },
         "model2": {
             "slope": float(slope_edu),
@@ -260,9 +334,13 @@ def compute_econometric_summary(
             "ci_high": float(ci_edu_high),
             "rmse": rmse_edu,
             "mae": mae_edu,
+            "shapiro_w": float(shapiro_w2),
+            "shapiro_p": float(shapiro_p2),
+            "uncensored": uncensored_edu,
         },
         "model3": _fit_multivariate_ols(df_clean),
         "corr_matrix": corr_matrix,
+        "spearman_matrix": spearman_matrix,
         "rank_corrs": rank_corrs,
     }
 
@@ -608,7 +686,8 @@ def generate_eda_report() -> None:
             f"As shown in Fig. 1, OLS regression of Life Expectancy on ln(GDP) yields R²={m1['r2']:.3f} "
             f"(p={m1['p']:.2e}), RMSE={m1['rmse']:.2f} years, and MAE={m1['mae']:.2f} years. The slope is "
             f"{m1['slope']:.2f} years per unit ln(GDP) (95% CI: [{m1['ci_low']:.2f}, {m1['ci_high']:.2f}]), meaning "
-            f"doubling GDP per capita is associated with +{m1['slope'] * np.log(2):.2f} years of life expectancy. "
+            f"doubling GDP per capita is associated with +{m1['slope'] * np.log(2):.2f} years of life expectancy "
+            f"(Breusch-Pagan LM={m1['bp_lm']:.2f}, p={m1['bp_p']:.3f}). "
             f"Because raw GDP is right-skewed, linear Pearson r={gdp_rc['pearson_r']:.2f} understates the relationship "
             f"relative to rank-based Spearman rho={gdp_rc['spearman_rho']:.2f}.",
             normal_style,
@@ -618,9 +697,15 @@ def generate_eda_report() -> None:
         Paragraph("Fig. 2. OLS Regression of Education Index vs. Child Mortality (95% CI).", caption_style),
         Paragraph(
             f"In Fig. 2, Education Index explains R²={m2['r2']:.3f} of Child Mortality variance (p={m2['p']:.2e}, "
-            f"RMSE={m2['rmse']:.2f}, MAE={m2['mae']:.2f} deaths/1,000). The slope is {m2['slope']:.1f} "
-            f"(95% CI: [{m2['ci_low']:.1f}, {m2['ci_high']:.1f}]), corresponding to {abs(m2['slope']) * 0.1:.2f} "
-            f"fewer deaths per 1,000 live births for each +0.10 increase in Education Index.",
+            f"RMSE={m2['rmse']:.2f}, MAE={m2['mae']:.2f} deaths/1,000; Shapiro-Wilk W={m2['shapiro_w']:.3f}, "
+            f"p={m2['shapiro_p']:.3f}). The slope is {m2['slope']:.1f} (95% CI: [{m2['ci_low']:.1f}, {m2['ci_high']:.1f}]), "
+            f"corresponding to {abs(m2['slope']) * 0.1:.2f} fewer deaths per 1,000 live births per +0.10 Education Index."
+            + (
+                f" Excluding floor-capped records (Mortality > 2.0, N={m2['uncensored']['n']}) yields "
+                f"slope={m2['uncensored']['slope']:.1f} (R²={m2['uncensored']['r2']:.3f})."
+                if m2["uncensored"] is not None
+                else ""
+            ),
             normal_style,
         ),
     ]
@@ -628,31 +713,34 @@ def generate_eda_report() -> None:
     # Section III.C: Multivariate OLS + Table III
     story.append(Paragraph("C. Multivariate OLS & Multicollinearity (VIF)", subheading_style))
     if m3 is not None:
-        multi_table_data = [["Predictor", "Beta", "SE", "p-val", "VIF"]]
+        multi_table_data = [["Predictor", "Beta", "Std B", "HC3 SE", "p(HC3)", "VIF"]]
         for p_row in m3["predictors"]:
-            p_str = f"{p_row['p_val']:.1e}" if p_row["p_val"] < 0.001 else f"{p_row['p_val']:.3f}"
+            p_str = f"{p_row['p_hc3']:.1e}" if p_row["p_hc3"] < 0.001 else f"{p_row['p_hc3']:.3f}"
             vif_str = "inf" if not np.isfinite(p_row["vif"]) else f"{p_row['vif']:.2f}"
             multi_table_data.append(
                 [
                     p_row["predictor"],
                     f"{p_row['beta']:+.3f}",
-                    f"{p_row['se']:.3f}",
+                    f"{p_row['beta_std']:+.2f}",
+                    f"{p_row['se_hc3']:.3f}",
                     p_str,
                     vif_str,
                 ]
             )
         table_multi = _build_ieee_table(
-            multi_table_data, [1.08 * inch, 0.51 * inch, 0.47 * inch, 0.59 * inch, 0.50 * inch]
+            multi_table_data, [0.95 * inch, 0.44 * inch, 0.42 * inch, 0.44 * inch, 0.48 * inch, 0.42 * inch]
         )
         story.append(Paragraph("TABLE III. MULTIVARIATE OLS FOR LIFE EXPECTANCY", caption_style))
         story.append(table_multi)
         story.append(Spacer(1, 5))
         story.append(
             Paragraph(
-                f"Controlling jointly for all five covariates (intercept={m3['intercept']:.2f}) increases explained "
-                f"variance to R²={m3['r2']:.3f} (Adj. R²={m3['adj_r2']:.3f}, RMSE={m3['rmse']:.2f} yr, "
-                f"MAE={m3['mae']:.2f} yr, df={m3['dof']}). Maximum VIF across predictors is {m3['max_vif']:.2f}, "
-                f"quantifying shared variance among wealth, education, sanitation, and physician density.",
+                f"Controlling jointly for all five covariates (intercept={m3['intercept']:.2f}) yields "
+                f"R²={m3['r2']:.3f} (Adj. R²={m3['adj_r2']:.3f}, RMSE={m3['rmse']:.2f} yr, MAE={m3['mae']:.2f} yr, "
+                f"df={m3['dof']}). Maximum VIF is {m3['max_vif']:.2f}. Diagnostics show Breusch-Pagan "
+                f"LM={m3['bp_lm']:.2f} (p={m3['bp_p']:.3f}), Shapiro-Wilk W={m3['shapiro_w']:.3f} "
+                f"(p={m3['shapiro_p']:.3f}), and {m3['influential_count']} observations with Cook's D > 4/N "
+                f"(max D={m3['max_cooks_d']:.3f}).",
                 normal_style,
             )
         )

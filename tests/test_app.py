@@ -25,35 +25,22 @@ def _ensure_dataset():
         generate_global_health_data().to_csv(csv_path, index=False)
 
 
-def test_app_all_pages():
-    """Test every page in the Streamlit app renders without exceptions."""
+def test_app_tabs_and_downloads():
+    """Test initial render, all 5 tabs, interactive radios, and download buttons."""
     at = AppTest.from_file(APP_PATH).run()
     assert not at.exception
     assert "Global Health Econometric Dashboard" in at.title[0].value
+    assert len(at.tabs) == 5
+    assert len(at.download_button) >= 2
 
-    sections = [
-        "Overview",
-        "Preston Curve (Wealth vs Health)",
-        "Education & Child Mortality",
-        "Multivariate OLS & Diagnostics",
-        "Multivariate Heatmap",
-        "Report Download",
-    ]
-
-    for section in sections:
-        at.sidebar.radio[0].set_value(section).run()
-        assert not at.exception
-
-
-def test_report_download_button():
-    """Test that the Report Download section shows a download button or missing-report error."""
-    at = AppTest.from_file(APP_PATH).run()
-    at.sidebar.radio[0].set_value("Report Download").run()
-    assert not at.exception
-
-    has_button = len(at.download_button) > 0
-    has_error = len(at.error) > 0
-    assert has_button or has_error
+    # Switch correlation method to Spearman and residual diagnostics to Preston Curve
+    for radio in at.radio:
+        if "Spearman (Rank)" in radio.options:
+            radio.set_value("Spearman (Rank)").run()
+            assert not at.exception
+        elif "Preston Curve OLS" in radio.options:
+            radio.set_value("Preston Curve OLS").run()
+            assert not at.exception
 
 
 def test_region_filter_guardrail():

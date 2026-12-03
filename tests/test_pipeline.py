@@ -105,15 +105,26 @@ def test_get_95_ci_guard():
 
 
 def test_compute_econometric_summary():
-    """Test econometric summary returns valid descriptive, OLS, VIF, and Shapiro diagnostics."""
+    """Test econometric summary returns valid descriptive, OLS, HC3, BP, Cook's D, VIF, and Shapiro diagnostics."""
     df = _sample_valid_df()
     stats = generate_eda_report.compute_econometric_summary(df, initial_rows=12)
     assert stats["n_obs"] == 12
     assert 0.9 < stats["model1"]["r2"] <= 1.0
+    assert stats["model1"]["bp_lm"] >= 0.0
+    assert 0.0 <= stats["model1"]["bp_p"] <= 1.0
+    assert 0.0 <= stats["model1"]["shapiro_p"] <= 1.0
+    assert 0.0 <= stats["model2"]["shapiro_p"] <= 1.0
+    assert stats["model2"]["uncensored"] is not None
     assert stats["model3"] is not None
     assert len(stats["model3"]["predictors"]) == 5
     assert all(p["vif"] >= 1.0 for p in stats["model3"]["predictors"])
-    assert 0.0 <= stats["model1"]["shapiro_p"] <= 1.0
+    assert all(p["se_hc3"] >= 0.0 and 0.0 <= p["p_hc3"] <= 1.0 for p in stats["model3"]["predictors"])
+    assert all(np.isfinite(p["beta_std"]) for p in stats["model3"]["predictors"])
+    assert stats["model3"]["max_cooks_d"] >= 0.0
+    assert stats["model3"]["influential_count"] >= 0
+    assert 0.0 <= stats["model3"]["bp_p"] <= 1.0
+    assert 0.0 <= stats["model3"]["shapiro_p"] <= 1.0
+    assert stats["spearman_matrix"].shape == stats["corr_matrix"].shape
 
     # Small sample (n=4) should skip multivariate SEs cleanly without error
     tiny_stats = generate_eda_report.compute_econometric_summary(df.iloc[:4].copy(), initial_rows=4)

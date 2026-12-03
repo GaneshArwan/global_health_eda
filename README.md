@@ -10,19 +10,19 @@
 
 ## What This Project Does
 
-This repository runs an end-to-end exploratory data analysis (EDA) workflow over 200 synthetic country records (`N=183` complete cases after listwise filtering). It estimates bivariate and multivariate ordinary least squares (OLS) models, checks multicollinearity (VIF) and residual normality (Shapiro-Wilk), compiles a two-page IEEE PDF report (`eda_research_report.pdf`), and exposes the same calculations in an interactive Streamlit app (`app.py`).
+This repository runs an end-to-end exploratory data analysis (EDA) workflow over 200 synthetic country records (`N=183` complete cases after listwise filtering). It estimates bivariate and multivariate ordinary least squares (OLS) models with HC3 robust standard errors, checks multicollinearity (VIF), heteroscedasticity (Breusch-Pagan), influential observations (Cook's Distance), and residual normality (Shapiro-Wilk), compiles a two-page IEEE PDF report (`eda_research_report.pdf`), and renders interactive Altair visualizations in a Streamlit app (`app.py`).
 
 ## Verified Econometric Results (`N=183`, Seed `42`)
 
 | Model / Check | Outcome | Key Estimates |
 |---|---|---|
-| Preston Curve OLS (`ln(GDP)` -> `Life_Expectancy`) | Longevity (years) | `R² = 0.852`, slope `= 5.54` (`95% CI: [5.20, 5.88]`), `RMSE = 2.96`, `p = 4.54e-77` |
-| Education OLS (`Education_Index` -> `Child_Mortality_Per_1000`) | Child deaths / 1k | `R² = 0.635`, slope `= -143.9` (`95% CI: [-159.9, -127.9]`), `RMSE = 12.81`, `p = 1.77e-41` |
-| Multivariate OLS (5 predictors -> `Life_Expectancy`) | Longevity (years) | `R² = 0.900`, `Adj. R² = 0.897`, `RMSE = 2.44`, `Max VIF = 5.40`, `df = 177` |
-| Residual Diagnostics (Preston OLS) | Model fit & tails | `9` outliers (`\|Z\| > 2`), Shapiro-Wilk `W = 0.994` (`p = 0.649`) |
+| Preston Curve OLS (`ln(GDP)` -> `Life_Expectancy`) | Longevity (years) | `R² = 0.852`, slope `= 5.54` (`95% CI: [5.20, 5.88]`), `RMSE = 2.96`, `BP p = 0.192` |
+| Education OLS (`Education_Index` -> `Child_Mortality_Per_1000`) | Child deaths / 1k | `R² = 0.635`, slope `= -143.9` (`RMSE = 12.81`), uncensored (`N=142`): `-147.8` |
+| Multivariate OLS (5 predictors -> `Life_Expectancy`) | Longevity (years) | `R² = 0.900`, `Adj. R² = 0.897`, `RMSE = 2.44`, `Max VIF = 5.40`, `BP p = 0.742` |
+| Residual & Influence Diagnostics | Fit & influence | `9` Preston outliers (`\|Z\| > 2`), Shapiro-Wilk `W = 0.994` (`p = 0.649`), max Cook's `D = 0.079` |
 | Boundary Censoring Audit | Floor / ceiling caps | `Life_Expectancy >= 85`: `7` (`3.8%`); `Child_Mortality <= 2`: `41` (`22.4%`) |
 
-Controlling for income, education (`p = 4.38e-07`), and sanitation (`p = 3.49e-08`), raw healthcare spending share (`p = 0.811`) and physician density (`p = 0.622`) add minimal partial explanatory power in the simulated structural equations.
+Controlling for income, education (`HC3 p = 4.48e-07`), and sanitation (`HC3 p = 3.09e-07`), raw healthcare spending share (`HC3 p = 0.813`) and physician density (`HC3 p = 0.653`) add minimal partial explanatory power in the simulated structural equations.
 
 ## Quick Start
 
